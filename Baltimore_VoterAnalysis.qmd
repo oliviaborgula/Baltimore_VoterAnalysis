@@ -1,0 +1,306 @@
+---
+title: "Baltimore City Voter Turnout Analysis"
+subtitle: "Examining the relationship between neighborhood characteristics and voter participation"
+format:
+  html:
+    theme: darkly
+    toc: true
+    toc-depth: 3
+    smooth-scroll: true
+    code-fold: true
+    code-summary: "Show code"
+    fig-cap-location: bottom
+    mainfont: "Inter"
+
+execute:
+  warning: false
+  message: false
+
+editor: visual
+---
+
+<b>Predicting how factors including income, high school completition rate, internet access, unemployment and eviction rate play a role in voter turnout in different parts of Baltimore. </b>
+
+This analysis compares data from 55 Baltimore Community Statistical Areas, or CSAs. The geographic boundaries are made up of U.S. Census tracts and are used to track demographic, economic and social data. 
+All data is from <a href="https://bniajfi.org/indicator/Housing%20And%20Community%20Development/?chkYears[]=2016">Baltimore Neighborhood Indicators Alliance</a>, a research unit at the University of Baltimore dedicated to providing open-source data. 
+This data is from 2016, the latest complete set of data from a presidential election year, which consistently see more turnout than midterm or odd-number years. 
+
+###  Setup
+Load libraries necessary for analysis and datasets from Baltimore Neighborhood Indicators Alliance
+```{r}
+#load libraries
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(corrplot)
+library(GGally)
+library(car)  
+library(broom)   
+
+#load data 
+
+turnout <- read_excel("data/voter_turnout.xlsx")%>% rename(csa = 1, turnout = 2) #voter turnout rate by CSA
+income  <- read_excel("data/median_household_income.xlsx")%>% rename(csa = 1, income = 2) #median household income by CSA 
+hs_comp <- read_excel("data/hs_completion.xlsx")%>% rename(csa = 1, hs_completion = 2) #highschool completion rate by CSA
+internet <- read_excel("data/internet_access.xlsx")%>% rename(csa = 1, internet = 2) #pct of households with internet access by CSA 
+unemploy <- read_excel("data/unemployment_rate.xlsx")%>% rename(csa = 1, unemployment = 2) #unemployment rate by CSA 
+evictions <- read_excel("data/evictions.xlsx")%>%rename(csa = 1, eviction_rate = 2) #eviction rate per 1000 people in each CSA
+
+#style for all graphs
+theme_set(
+  theme_minimal(base_size = 13) +
+    theme(
+      plot.title = element_text(face = "bold", size = 16),
+      plot.subtitle = element_text(size = 12),
+      panel.grid.minor = element_blank(),
+      axis.title = element_text(face = "bold")
+    )
+)
+```
+
+
+### Data cleaning
+
+After merging the datasets, the citywide aggregate row was removed to focus exclusively on neighborhood-level variation. Any CSAs with missing data were excluded from the analysis to ensure consistency across variables. All variables were converted to numeric format prior to analysis.
+
+```{r}
+#merge separate datasets into one for analysis by performing a left join on the shared "csa" column 
+df <- turnout %>%
+  left_join(income,    by = "csa") %>%
+  left_join(hs_comp,   by = "csa") %>%
+  left_join(internet,  by = "csa") %>%
+  left_join(unemploy,  by = "csa") %>%
+  left_join(evictions, by = "csa")
+ 
+#drop Baltimore City aggregate row 
+df <- df %>% filter(csa != "Baltimore City")
+ 
+#check for missing values
+cat("--- Missing values per column ---\n")
+print(colSums(is.na(df)))
+ 
+#drop rows with any NA (or use na.omit(df))
+df_clean <- df %>% filter(complete.cases(df))
+cat("\nNeighborhoods retained after removing NAs:", nrow(df_clean), "\n")
+ 
+#ensure all numeric columns are numeric
+df_clean <- df_clean %>%
+  mutate(across(-csa, as.numeric))
+```
+
+###  Exploratory analysis 
+Before building regression models, it is useful to understand how voter turnout varies across Baltimore neighborhoods and how turnout relates to each socioeconomic indicator.
+
+The summary statistics provide a high-level overview of variation across Baltimore's Community Statistical Areas. Large differences in turnout, income, and educational attainment suggest that neighborhood characteristics may help explain voter participation rates.
+
+```{r}
+#summary statistics 
+cat("\n--- Summary Statistics ---\n")
+print(summary(df_clean))
+```
+
+The histogram below shows how voter turnout was distributed across Baltimore neighborhoods during the 2016 presidential election. Understanding the spread of turnout rates helps establish how much variation exists for the regression models to explain.
+```{r}
+#plot voter turnout distribution with histogram 
+ggplot(df_clean, aes(x = turnout)) +
+  geom_histogram(bins = 15, fill = "steelblue", color = "white") +
+  labs(title = "Distribution of Voter Turnout by CSA",
+       x = "% Adults Who Voted (2016)", y = "Count") 
+```
+
+Correlation analysis provides an initial look at how variables move together. Positive correlations indicate that two variables tend to increase together, while negative correlations indicate that one tends to decrease as the other increases. This analysis also helps identify potential multicollinearity issues before fitting regression models.
+
+```{r}
+#plot correlation matrix for all indicators used 
+num_df <- df_clean %>% select(-csa)
+ 
+cor_matrix <- cor(num_df, use = "complete.obs")
+cat("\n--- Correlation Matrix ---\n")
+print(round(cor_matrix, 2))
+ 
+corrplot(cor_matrix,
+         method  = "color",
+         type    = "upper",
+         addCoef.col = "black",
+         tl.col  = "black",
+         number.cex = 0.75,
+         title   = "Correlation Matrix",
+         mar     = c(0,0,1,0))
+```
+
+Scatterplots allow us to visualize the relationship between voter turnout and each neighborhood characteristic individually. The fitted regression line provides a preliminary indication of whether turnout tends to increase or decrease as each predictor changes.
+
+```{r}
+#generate a scatterplot for each predictor compared to voter turnout 
+ggpairs(num_df,
+        columns     = 1:ncol(num_df),
+        columnLabels = c("Turnout", "Income", "HS Completion",
+                         "Internet", "Unemployment", "Eviction Rate"),
+        title = "Pairwise Relationships") 
+ 
+#generate individual scatterplots for each indicator with proper labeling 
+predictors <- list(
+  income       = "Median Household Income",
+  hs_completion = "HS Completion Rate (%)",
+  internet     = "Households with Internet Access (%)",
+  unemployment = "Unemployment Rate (%)",
+  eviction_rate = "Eviction Rate (per 1,000)"
+)
+ 
+for (pred in names(predictors)) {
+  p <- ggplot(df_clean, aes(x = .data[[pred]], y = turnout, label = csa)) +
+    geom_point(color = "steelblue", size = 2) +
+    geom_smooth(method = "lm", se = TRUE, color = "firebrick") +
+    geom_text(size = 2.5, vjust = -0.5, check_overlap = TRUE) +
+    labs(
+      title = paste("Voter Turnout vs.", predictors[[pred]]),
+      x = predictors[[pred]],
+      y = "Voter Turnout (%)"
+    )
+
+  print(p)
+}
+```
+
+Bivariate regression models: Each predictor was first tested individually using a simple linear regression model. These models estimate the independent relationship between turnout and a single predictor while providing a measure of explanatory power through the R² statistic, a metric that measures how well a regression model explains the variance of a target variable
+```{r}
+#bivariate regressions
+#run one prediction at a time 
+cat("\n--- Bivariate Regression Results ---\n")
+ 
+for (pred in names(predictors)) {
+  formula  <- as.formula(paste("turnout ~", pred))
+  model    <- lm(formula, data = df_clean)
+  r2       <- summary(model)$r.squared
+  coef_row <- tidy(model) %>% filter(term == pred)
+  cat(sprintf("%-20s | R²=%.3f | β=%.4f | p=%.4f\n",
+              pred, r2, coef_row$estimate, coef_row$p.value))
+}
+ 
+```
+
+Neighborhood characteristics are often related to one another. To estimate the independent relationship between each factor and voter turnout, a multivariate regression model was constructed using all available predictors. The full model was then simplified by removing variables that did not contribute meaningfully to explanatory power.
+```{r}
+#multivariate linear regression
+#full model with all predictors 
+model_full <- lm(turnout ~ income + hs_completion + internet +
+                   unemployment + eviction_rate,
+                 data = df_clean)
+ 
+cat("\n--- Full Model Summary ---\n")
+print(summary(model_full))
+ 
+#check for multicollinearity (variance inflation factors) 
+cat("\n--- Variance Inflation Factors (VIF) ---\n")
+print(vif(model_full))
+#VIF > 5 (or > 10) signals problematic collinearity
+
+#findings: 
+#internet, unemployment, and eviction rate were not significant
+#in the full model (p > 0.45) and VIF scores were all clean (<3.1),
+#so they are dropped. Income and HS completion explain 51% of variance with both predictors significant.
+ 
+#final model 
+model_final <- lm(turnout ~ income + hs_completion, data = df_clean)
+ 
+cat("\n--- Final Model Summary ---\n")
+print(summary(model_final))
+ 
+#AIC comparison 
+cat("\n--- Model Comparison (AIC) ---\n")
+cat("Full model AIC:  ", AIC(model_full), "\n")
+cat("Final model AIC: ", AIC(model_final), "\n")
+cat("(Lower AIC = better trade-off of fit vs. complexity)\n")
+```
+
+Diagnostic plots were examined to determine whether the final model satisfies the assumptions of linear regression. These plots help identify influential observations, nonlinear relationships and heteroskedasticity.
+```{r}
+#regression diagnostics
+par(mfrow = c(2, 2))
+plot(model_final)
+par(mfrow = c(1, 1))
+ 
+#residuals vs. each predictor
+df_clean$residuals <- residuals(model_final)
+ 
+for (pred in names(predictors)) {
+  p <- ggplot(df_clean, aes(x = .data[[pred]], y = residuals)) +
+    geom_point(color = "steelblue") +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "firebrick") +
+    geom_smooth(method = "loess", se = FALSE, color = "grey50") +
+    labs(
+      title = paste("Residuals vs.", pred),
+      x = pred,
+      y = "Residual"
+    )
+
+  print(p)
+}
+```
+
+The final model generates an expected turnout rate for each neighborhood based on income and educational attainment. Comparing predicted and observed turnout highlights communities that voted at higher or lower rates than expected. Neighborhoods with large residuals may be influenced by factors not captured in the model.
+```{r}
+#predicted versus actual and outlier identification
+df_clean$predicted <- fitted(model_final)
+df_clean$residuals <- residuals(model_final)
+ 
+ggplot(df_clean, aes(x = predicted, y = turnout, label = csa)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  geom_point(color = "steelblue", size = 2) +
+  geom_text(size = 2.5, vjust = -0.6, check_overlap = TRUE) +
+  labs(title = "Predicted vs. Actual Voter Turnout",
+       x     = "Predicted Turnout (%)",
+       y     = "Actual Turnout (%)") 
+
+#neighborhoods furthest from predictions
+cat("\n--- Largest Residuals (over/under performers) ---\n")
+df_clean %>%
+  select(csa, turnout, predicted, residuals) %>%
+  arrange(desc(abs(residuals))) %>%
+  slice_head(n = 10) %>%
+  print()
+```
+
+The coefficient table below summarizes the estimated effects of income and high school completion rates on voter turnout. Model fit statistics are also reported to evaluate overall explanatory power.
+```{r}
+#final table showing coefficients
+cat("\n--- Final Model Coefficients ---\n")
+tidy(model_final, conf.int = TRUE) %>%
+  mutate(across(where(is.numeric), \(x) round(x, 3))) %>%
+  print()
+ 
+cat("\n--- Model Fit ---\n")
+glance(model_final) %>%
+  select(r.squared, adj.r.squared, AIC, BIC, p.value) %>%
+  mutate(across(everything(), \(x) round(x, 3))) %>%
+  print()
+```
+
+
+::: {.callout-important}
+Income and high school completion rates emerged as the strongest predictors of voter turnout in Baltimore neighborhoods. Together they explained approximately 51% of turnout variation across CSAs.
+:::
+
+### Methodology 
+
+Exploratory data analysis was conducted to better understand the distribution of voter turnout and the relationships between turnout and neighborhood characteristics. Summary statistics provide an overview of variation across neighborhoods, while histograms, correlation matrices, and scatterplots help identify potential trends, outliers, and relationships between variables.
+
+Particular attention was given to median household income and high school completion rates, which emerged as the strongest predictors of turnout during the exploratory phase. 
+
+Separate linear regression models were estimated for each predictor to measure its individual relationship with voter turnout. These bivariate models provide an initial assessment of which variables explain the greatest share of variation in turnout across neighborhoods.
+
+The coefficient estimates indicate the direction and magnitude of each relationship, while R² values show the proportion of turnout variation explained by each variable alone.
+
+Because socioeconomic characteristics are often related to one another, a multivariate regression model was estimated to assess the independent effect of each variable while controlling for the others.
+
+The full model included median household income, high school completion, internet access, unemployment, and eviction rates. Variance Inflation Factors (VIFs) were calculated to assess multicollinearity among predictors. Variables with consistently weak relationships and high p-values were evaluated for removal in order to create a more parsimonious model.
+
+Model performance was evaluated using the Akaike Information Criterion (AIC), which balances explanatory power against model complexity. Lower AIC values indicate a better trade-off between model fit and the number of predictors included.
+
+Comparing the full and reduced models helps determine whether additional variables improve explanatory power enough to justify their inclusion.
+
+Diagnostic tests were performed to evaluate whether the final regression model satisfies the assumptions of linear regression. Residual plots were examined for evidence of nonlinearity, unequal variance, influential observations, or systematic patterns that could bias coefficient estimates.
+
+
+
+
